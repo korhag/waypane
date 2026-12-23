@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-23
+
+### Fixed
+
+- **Dragging multiple files** — Drag any selected file in Details or Grid to send the whole selection to a website or another app. A click without dragging still selects just one file.
+
 ## [0.31.0] - 2026-12-18
 
 ### Changed

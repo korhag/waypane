@@ -133,7 +133,7 @@ from PyQt5.QtCore import (
     QMimeDatabase, QFileSystemWatcher,
 )
 from PyQt5.QtGui import (
-    QDrag, QDesktopServices, QIcon, QKeySequence,
+    QDrag, QDesktopServices, QIcon, QKeySequence, QMouseEvent,
     QFontMetrics,
 )
 
@@ -1357,6 +1357,50 @@ class FileTableItemDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
 
 
+class _FileDragMixin:
+    """Keep a press on a selected group separate from click and range selection."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._group_press = None
+        self._group_dragged = False
+
+    def _pressFile(self, event, index, on_group):
+        self._group_press = None
+        self._group_dragged = False
+        if on_group and event.modifiers() == Qt.NoModifier:
+            # Let Qt handle a plain click only if the button comes up without a drag.
+            self._group_press = QMouseEvent(event)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+        self.panelPressed.emit()
+        if not index.isValid():
+            self.emptyAreaPressed.emit()
+
+    def mouseMoveEvent(self, event):
+        if self._group_press is None or not event.buttons() & Qt.LeftButton:
+            super().mouseMoveEvent(event)
+            return
+        event.accept()
+        if self._group_dragged:
+            return
+        distance = (event.pos() - self._group_press.pos()).manhattanLength()
+        if distance >= QApplication.startDragDistance():
+            # A cancelled native drag can return while the button is still down.
+            self._group_dragged = True
+            self.startDrag(Qt.CopyAction | Qt.MoveAction)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._group_press is not None:
+            press, self._group_press = self._group_press, None
+            if self._group_dragged:
+                event.accept()
+                return
+            super().mousePressEvent(press)
+        super().mouseReleaseEvent(event)
+
+
 # ============================================================
 # Class: FileTableView
 # Purpose: QTableView subclass with drag-and-drop initiation,
@@ -1364,7 +1408,7 @@ class FileTableItemDelegate(QStyledItemDelegate):
 #          (clicking an already-selected file starts rename
 #          after a short delay, like Windows Explorer).
 # ============================================================
-class FileTableView(QTableView):
+class FileTableView(_FileDragMixin, QTableView):
 
     filesDropped = pyqtSignal(list, str, bool)
     slowClickRenameRequested = pyqtSignal()
@@ -1513,38 +1557,21 @@ class FileTableView(QTableView):
     # Double-clicking cancels the timer so it navigates instead.
     # --------------------------------------------------------
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._drag_start_pos = event.pos()
-            clicked_index = self.indexAt(event.pos())
-            if clicked_index.isValid():
-                self._selection_anchor_row = clicked_index.row()
-                selected_rows = self.selectionModel().selectedRows()
-                self._press_was_on_selected_row = any(
-                    sr.row() == clicked_index.row() for sr in selected_rows
-                )
-            else:
-                self._selection_anchor_row = -1
-                self._press_was_on_selected_row = False
-
-            selected_rows = self.selectionModel().selectedRows()
-            is_single_selected = (
-                len(selected_rows) == 1
-                and clicked_index.isValid()
-                and selected_rows[0].row() == clicked_index.row()
-            )
-
-            if is_single_selected and not self._rename_timer.isActive():
-                self._slow_click_row = clicked_index.row()
-                self._rename_timer.start(self.RENAME_CLICK_DELAY_MS)
-            else:
-                self._rename_timer.stop()
-                self._slow_click_row = -1
-
-        super().mousePressEvent(event)
-        if event.button() == Qt.LeftButton:
-            self.panelPressed.emit()
-            if not self.indexAt(event.pos()).isValid():
-                self.emptyAreaPressed.emit()
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._drag_start_pos = event.pos()
+        index = self.indexAt(event.pos())
+        self._selection_anchor_row = index.row()
+        selection = self.selectionModel()
+        self._press_was_on_selected_row = index.isValid() and selection.isSelected(index)
+        count = len(selection.selectedRows()) if self._press_was_on_selected_row else 0
+        if count == 1 and not self._rename_timer.isActive():
+            self._slow_click_row = index.row()
+            self._rename_timer.start(self.RENAME_CLICK_DELAY_MS)
+        else:
+            self.cancelPendingRename()
+        self._pressFile(event, index, count > 1)
 
     def mouseDoubleClickEvent(self, event):
         self._rename_timer.stop()
@@ -1589,6 +1616,7 @@ class FileTableView(QTableView):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._drag_start_pos = None
             self._selection_anchor_row = -1
             self._updateEdgeScroll(False, 0)
         super().mouseReleaseEvent(event)
@@ -1597,7 +1625,8 @@ class FileTableView(QTableView):
     # Drag initiation
     # --------------------------------------------------------
     def mouseMoveEvent(self, event):
-        if not (event.buttons() & Qt.LeftButton) or self._drag_start_pos is None:
+        if (self._group_press is not None or not (event.buttons() & Qt.LeftButton)
+                or self._drag_start_pos is None):
             self._updateEdgeScroll(False, 0)
             super().mouseMoveEvent(event)
             return
@@ -1605,9 +1634,7 @@ class FileTableView(QTableView):
         distance = (event.pos() - self._drag_start_pos).manhattanLength()
         # Drag-to-select: when user did not press on an already-selected row, always
         # extend selection by drag. Only start file-drag when they pressed on a selected row.
-        doing_select_drag = not self._press_was_on_selected_row
-
-        if doing_select_drag or distance < QApplication.startDragDistance():
+        if not self._press_was_on_selected_row:
             # Extend selection from anchor to current row (and optionally auto-scroll)
             if self._selection_anchor_row >= 0:
                 current_index = self.indexAt(event.pos())
@@ -1632,28 +1659,29 @@ class FileTableView(QTableView):
                     self._updateEdgeScroll(True, 1)
                 else:
                     self._updateEdgeScroll(False, 0)
-            if doing_select_drag:
-                event.accept()
-                return
-            super().mouseMoveEvent(event)
+            event.accept()
+            return
+
+        if distance < QApplication.startDragDistance():
+            event.accept()
             return
 
         # File-drag: user pressed on a selected row and moved past threshold
         self._selection_anchor_row = -1
         self._updateEdgeScroll(False, 0)
-        self._rename_timer.stop()
-        self._slow_click_row = -1
+        self.cancelPendingRename()
+        self.startDrag(Qt.CopyAction | Qt.MoveAction)
 
+    def startDrag(self, supported_actions):
         selected_indexes = self.selectionModel().selectedRows()
         if not selected_indexes:
-            super().mouseMoveEvent(event)
             return
 
         drag = QDrag(self)
         mime_data = self.model().mimeData(selected_indexes)
         drag.setMimeData(mime_data)
 
-        drag.exec_(Qt.CopyAction | Qt.MoveAction, Qt.MoveAction)
+        drag.exec_(supported_actions, Qt.MoveAction)
 
     # --------------------------------------------------------
     # Drop handling
@@ -1751,7 +1779,7 @@ class FileGridItemDelegate(QStyledItemDelegate):
         return super().sizeHint(option, index)
 
 
-class FileGridView(QListView):
+class FileGridView(_FileDragMixin, QListView):
     filesDropped = pyqtSignal(list, str, bool)
     slowClickRenameRequested = pyqtSignal()
     emptyAreaPressed = pyqtSignal()
@@ -1802,19 +1830,18 @@ class FileGridView(QListView):
         self._slow_click_row = -1
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            index = self.indexAt(event.pos())
-            selected = self.selectionModel().selectedRows()
-            if index.isValid() and len(selected) == 1 and selected[0].row() == index.row():
-                self._slow_click_row = index.row()
-                self._rename_timer.start(600)
-            else:
-                self.cancelPendingRename()
-        super().mousePressEvent(event)
-        if event.button() == Qt.LeftButton:
-            self.panelPressed.emit()
-            if not self.indexAt(event.pos()).isValid():
-                self.emptyAreaPressed.emit()
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        index = self.indexAt(event.pos())
+        selection = self.selectionModel()
+        count = len(selection.selectedRows()) if index.isValid() and selection.isSelected(index) else 0
+        if count == 1:
+            self._slow_click_row = index.row()
+            self._rename_timer.start(600)
+        else:
+            self.cancelPendingRename()
+        self._pressFile(event, index, count > 1)
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.LeftButton:

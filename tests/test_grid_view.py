@@ -3,8 +3,10 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
@@ -42,6 +44,79 @@ class TestGridView(unittest.TestCase):
         self.panel.deleteLater()
         QTest.qWait(0)
         self.temp.cleanup()
+
+    @staticmethod
+    def _move_with_button(view, pos):
+        event = QMouseEvent(QEvent.MouseMove, pos, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(view.viewport(), event)
+
+    def test_drag_selected_group_or_click_one_file(self):
+        for layout in ("details", "grid"):
+            with self.subTest(layout=layout):
+                self.panel.setViewLayout(layout)
+                QApplication.processEvents()
+                view = self.panel.activeItemView()
+                viewport = view.viewport()
+                points = [view.visualRect(view.model().index(i, 0)).center() for i in (0, 2, 4)]
+                QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier, points[0])
+                for point in points[1:]:
+                    QTest.mouseClick(viewport, Qt.LeftButton, Qt.ControlModifier, point)
+                group = self.panel.selectedPaths()
+                self.assertEqual(len(group), 3)
+                middle = points[1]
+                end = middle + QPoint(QApplication.startDragDistance() + 1, 0)
+                drags = []
+
+                def record_drag(actions):
+                    mime = view.model().mimeData(view.selectionModel().selectedRows())
+                    drags.append([os.path.normpath(url.toLocalFile()) for url in mime.urls()])
+
+                with patch.object(view, "startDrag", side_effect=record_drag):
+                    QTest.mousePress(viewport, Qt.LeftButton, Qt.NoModifier, middle)
+                    self.assertCountEqual(self.panel.selectedPaths(), group)
+                    self._move_with_button(view, middle + QPoint(1, 0))
+                    self.assertCountEqual(self.panel.selectedPaths(), group)
+                    self.assertFalse(drags)
+                    self._move_with_button(view, end)
+                    # Cancelling the drag can leave the mouse button held down.
+                    self._move_with_button(view, end + QPoint(2, 0))
+                    QTest.mouseRelease(viewport, Qt.LeftButton, Qt.NoModifier, end)
+                self.assertEqual(len(drags), 1)
+                self.assertCountEqual(drags[0], group)
+                self.assertCountEqual(self.panel.selectedPaths(), group)
+                QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier, middle)
+                self.assertEqual(self.panel.selectedPaths(), [os.path.join(self.temp.name, "file2.txt")])
+
+    def test_drag_from_unselected_row_still_extends_range(self):
+        view = self.panel.tableView()
+        viewport = view.viewport()
+        start, end = [view.visualRect(view.model().index(i, 0)).center() for i in (1, 3)]
+        with patch.object(view, "startDrag") as drag:
+            QTest.mousePress(viewport, Qt.LeftButton, Qt.NoModifier, start)
+            self._move_with_button(view, end)
+            QTest.mouseRelease(viewport, Qt.LeftButton, Qt.NoModifier, end)
+            drag.assert_not_called()
+        self.assertCountEqual(
+            self.panel.selectedPaths(),
+            [os.path.join(self.temp.name, f"file{i}.txt") for i in (1, 2, 3)],
+        )
+
+    def test_shift_selection_and_ctrl_toggle_on_selected_group(self):
+        for layout in ("details", "grid"):
+            with self.subTest(layout=layout):
+                self.panel.setViewLayout(layout)
+                QApplication.processEvents()
+                view = self.panel.activeItemView()
+                first, middle, last = [view.visualRect(view.model().index(i, 0)).center()
+                                       for i in (0, 1, 2)]
+                QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, first)
+                QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ShiftModifier, last)
+                self.assertEqual(len(self.panel.selectedPaths()), 3)
+                QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ControlModifier, middle)
+                self.assertCountEqual(
+                    self.panel.selectedPaths(),
+                    [os.path.join(self.temp.name, f"file{i}.txt") for i in (0, 2)],
+                )
 
     def test_grid_selection_survives_layout_switch_and_rename(self):
         self.panel.setViewLayout("grid")
