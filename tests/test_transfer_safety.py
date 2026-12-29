@@ -234,6 +234,20 @@ class RetryLedgerTests(unittest.TestCase):
 
 class StreamCapabilityTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'nt', 'Windows stream enumeration')
+    def test_unlisted_zone_probe_distinguishes_unsupported_names_from_access_errors(self):
+        import windows_file_safety as safety
+        with mock.patch.object(safety._kernel, 'FindFirstStreamW', return_value=safety._INVALID_HANDLE), \
+             mock.patch.object(safety.ctypes, 'get_last_error', return_value=87), \
+             mock.patch.object(safety, '_volume_has_streams', return_value=False), \
+             mock.patch.object(safety.os, 'stat') as probe:
+            probe.side_effect = OSError(None, 'Invalid name', 'test:Zone.Identifier', 123)
+            self.assertEqual(safety.stream_names('test'), [])
+            probe.assert_called_once_with('test:Zone.Identifier')
+            probe.side_effect = PermissionError('Access denied')
+            with self.assertRaises(PermissionError):
+                safety.stream_names('test')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows stream enumeration')
     def test_enumeration_failure_only_means_no_streams_when_volume_confirms_it(self):
         import windows_file_safety as safety
         with mock.patch.object(safety._kernel, 'FindFirstStreamW', return_value=safety._INVALID_HANDLE), \

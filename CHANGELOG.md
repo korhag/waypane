@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-29
+
+### Fixed
+
+- **Copying to Google Drive** — Waypane now checks the Windows download marker directly when a drive cannot list it. This prevents false copy failures and identifies missing file data before replacing an existing file.
+
 ## [0.31.1] - 2026-12-23
 
 ### Fixed

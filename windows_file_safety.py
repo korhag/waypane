@@ -56,6 +56,7 @@ _SHARE_READ = 1
 _SHARE_DELETE = 4
 _OPEN_EXISTING = 3
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
+_STREAM_UNSUPPORTED = (1, 50, 87)  # Invalid function, not supported, invalid parameter.
 
 
 def _error(path):
@@ -140,8 +141,8 @@ def stream_names(path):
         code = ctypes.get_last_error()
         if code == 38:
             return []
-        if code in (1, 87) and not _volume_has_streams(path):
-            return []
+        if code in _STREAM_UNSUPPORTED and not _volume_has_streams(path):
+            return _probe_zone_identifier(path)
         raise OSError(None, ctypes.FormatError(code).strip(), path, code)
     names = []
     try:
@@ -157,6 +158,21 @@ def stream_names(path):
     finally:
         _kernel.FindClose(handle)
     return names
+
+
+def _probe_zone_identifier(path):
+    """Google Drive can store the Windows download marker without listing streams."""
+    suffix = ':Zone.Identifier'
+    try:
+        os.stat(path + suffix)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        # A filesystem without stream syntax can reject the name itself.
+        if getattr(exc, 'winerror', None) in (*_STREAM_UNSUPPORTED, 123):  # ERROR_INVALID_NAME
+            return []
+        raise
+    return [suffix]
 
 
 def _volume_has_streams(path):

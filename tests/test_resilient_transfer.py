@@ -1,5 +1,6 @@
 """Copy/move outcomes, unattended recovery, and large size regressions."""
 import ctypes
+from contextlib import contextmanager
 from datetime import datetime
 import os
 import tempfile
@@ -35,6 +36,23 @@ def write(path, content=b'data'):
 def read(path):
     with open(path, 'rb') as stream:
         return stream.read()
+
+
+@contextmanager
+def unlisted_streams(folder):
+    """Emulate a Drive mount that accepts Zone.Identifier but cannot list streams."""
+    import windows_file_safety as safety
+    find = safety._kernel.FindFirstStreamW
+
+    def find_first(path, *args):
+        if os.path.dirname(path) == folder:
+            ctypes.set_last_error(87)  # ERROR_INVALID_PARAMETER
+            return safety._INVALID_HANDLE
+        return find(path, *args)
+
+    with mock.patch.object(safety._kernel, 'FindFirstStreamW', side_effect=find_first), \
+         mock.patch.object(safety, '_volume_has_streams', return_value=False):
+        yield
 
 
 def wait_for(predicate, timeout=10000):
@@ -169,6 +187,48 @@ class TransferWorkerTests(unittest.TestCase):
         self.assertEqual(worker.result['failed'], 1)
         self.assertIn('only part', worker.issues[0]['error'])
         self.assertEqual(os.listdir(self.target), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows alternate streams')
+    def test_copy_and_replace_verify_unlisted_zone_identifier(self):
+        source = os.path.join(self.source, 'drawing.dwg')
+        dest = os.path.join(self.target, 'drawing.dwg')
+        zone = b'[ZoneTransfer]\r\nZoneId=3\r\n'
+        write(source, b'drawing')
+        write(source + ':Zone.Identifier', zone)
+        with unlisted_streams(self.target):
+            first = self.worker(source=source)
+            first.run()
+            self.assertEqual(first.issues, [])
+            self.assertEqual(first.result['copied'], 1)
+            self.assertEqual(read(dest + ':Zone.Identifier'), zone)
+
+            write(source, b'revised')
+            write(source + ':Zone.Identifier', zone)
+            replace = self.worker(source=source, choice='replace', expected={dest: destination_fingerprint(dest)})
+            replace.run()
+            self.assertEqual(replace.issues, [])
+            self.assertEqual(replace.result['copied'], 1)
+            self.assertEqual(read(dest), b'revised')
+            self.assertEqual(read(dest + ':Zone.Identifier'), zone)
+            self.assertEqual(os.listdir(self.target), ['drawing.dwg'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows alternate streams')
+    def test_missing_unlisted_zone_identifier_stops_replacement(self):
+        source = os.path.join(self.source, 'drawing.dwg')
+        dest = os.path.join(self.target, 'drawing.dwg')
+        write(source, b'incoming')
+        write(source + ':Zone.Identifier', b'zone')
+        write(dest, b'old')
+        with unlisted_streams(self.target):
+            worker = self.worker(source=source, choice='replace', expected={dest: destination_fingerprint(dest)})
+            with mock.patch('resilient_transfer.shutil.copystat',
+                            side_effect=lambda src, tmp: os.unlink(tmp + ':Zone.Identifier')):
+                worker.run()
+        self.assertEqual(worker.result['failed'], 1)
+        self.assertIn('Zone.Identifier', worker.issues[0]['error'])
+        self.assertEqual(read(source + ':Zone.Identifier'), b'zone')
+        self.assertEqual(read(dest), b'old')
+        self.assertEqual(os.listdir(self.target), ['drawing.dwg'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows alternate streams')
     def test_changed_stream_on_move_is_detected_even_with_same_size_and_time(self):

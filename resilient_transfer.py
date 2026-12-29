@@ -57,6 +57,22 @@ def source_fingerprint(path):
     return signature, tuple(streams)
 
 
+def _verify_staged_file(path, created, original):
+    """Check the temporary file and each data stream before touching the destination."""
+    staged = source_fingerprint(path)
+    if not staged or staged[0][:2] != (created.st_dev, created.st_ino):
+        raise OSError('The temporary copy disappeared or was replaced before verification.')
+    if staged[0][3] != original[0][3]:
+        raise OSError(f'The temporary copy has {staged[0][3]:,} bytes. Expected {original[0][3]:,}.')
+    sizes = {name: size for name, size, _ in staged[1]}
+    for name, size, _ in original[1]:
+        if sizes.get(name) != size:
+            raise OSError(f'The destination did not preserve additional file data ({name}). The original was kept.')
+    if len(staged[1]) != len(original[1]):
+        raise OSError('The temporary copy contains unexpected additional file data.')
+    return staged
+
+
 def destination_fingerprint(path):
     """Include named streams in the reviewed identity of a regular file."""
     signature = path_signature(path)
@@ -736,11 +752,7 @@ class ResilientTransferWorker(QThread):
                 except OSError as exc:
                     metadata_error = str(exc)
                 self._check()
-                staged = source_fingerprint(temporary)
-                if (not staged or staged[0][:2] != (output_identity.st_dev, output_identity.st_ino)
-                        or staged[0][3] != before.st_size
-                        or [s[:2] for s in staged[1]] != [s[:2] for s in original_fingerprint[1]]):
-                    raise OSError('The staged file or its additional data did not match the source.')
+                staged = _verify_staged_file(temporary, output_identity, original_fingerprint)
 
                 committed_destination = self._publish(
                     source, dest, temporary, output_identity, staged, checksums, replacing, stack)
